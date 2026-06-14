@@ -80,6 +80,36 @@ void CalculateHighlights(const std::vector<LevelEntry>& levels, double currentPr
     }
 }
 
+// Finds the most-recent (rightmost) user-drawn Balance Zone anchor rectangle on the given chart.
+// Mirrors BalanceZoneEngine's anchor matching (DRAWING_RECTANGLEHIGHLIGHT whose text contains the
+// anchor label) and its latest-by-right-edge selection (BalanceZoneEngine.cpp PickLatestAnchorByRightEdge).
+// Returns the anchor's top/bottom price via out-params; false if no matching anchor exists.
+bool FindLatestBZAnchor(SCStudyInterfaceRef sc, int chartNum, const SCString& label, double& outTop, double& outBot) {
+    s_UseTool d;
+    int idx = 0, guard = 0;
+    bool found = false;
+    int bestRight = 0, bestBegin = 0, bestLine = 0;
+    double bestTop = 0, bestBot = 0;
+    while (sc.GetUserDrawnChartDrawing(chartNum, DRAWING_RECTANGLEHIGHLIGHT, d, idx++) != 0) {
+        if (++guard > 5000) break;
+        if (d.Text.GetLength() == 0) continue;
+        if (label.GetLength() > 0 && strstr(d.Text.GetChars(), label.GetChars()) == nullptr) continue;
+        int right = (d.BeginIndex < d.EndIndex) ? d.EndIndex : d.BeginIndex;
+        int begin = d.BeginIndex;
+        int line  = d.LineNumber;
+        if (!found || right > bestRight ||
+            (right == bestRight && begin > bestBegin) ||
+            (right == bestRight && begin == bestBegin && line > bestLine)) {
+            found = true;
+            bestRight = right; bestBegin = begin; bestLine = line;
+            bestTop = (d.BeginValue > d.EndValue) ? d.BeginValue : d.EndValue;
+            bestBot = (d.BeginValue < d.EndValue) ? d.BeginValue : d.EndValue;
+        }
+    }
+    if (found) { outTop = bestTop; outBot = bestBot; }
+    return found;
+}
+
 void DrawHUD(SCStudyInterfaceRef sc, bool active, const SCString& prefix, int xPos, int yPos, int fontSize, COLORREF color) {
     const int hudLineID = 98765431;
     if (!active || sc.ArraySize == 0) {
@@ -251,7 +281,8 @@ SCSFExport scsf_LevelAggregator(SCStudyInterfaceRef sc) {
         IN_CLUSTER_THRESHOLD, IN_CLUSTER_HANDLING, IN_HDR_TABLE, IN_TABLE_X, IN_TABLE_Y, IN_TABLE_RANGE_LEVELS, IN_FONT_SIZE, IN_FONT_COLOR, IN_BG_COLOR, IN_HIGHLIGHT_COLOR,
         IN_HDR_LINE_SETTINGS, IN_LINE_STYLE, IN_LINE_WIDTH, IN_LINE_COLOR, IN_SHOW_LINE_LABELS, IN_SHOW_LINE_PRICE, IN_SHORT_LINE_BARS, IN_LABEL_MARGIN,
         IN_HDR_SORT, IN_SORT_BY_1, IN_SORT_BY_2,
-        IN_HDR_EXPORT, IN_EXPORT_ON_SCAN, IN_OUTPUT_DEST, IN_FILE_PATH, IN_USE_TEMPLATE, IN_TEMPLATE_PATH, IN_INCLUDE_CHART_NAME, IN_INCLUDE_DESCRIPTION
+        IN_HDR_EXPORT, IN_EXPORT_ON_SCAN, IN_OUTPUT_DEST, IN_FILE_PATH, IN_USE_TEMPLATE, IN_TEMPLATE_PATH, IN_INCLUDE_CHART_NAME, IN_INCLUDE_DESCRIPTION,
+        IN_HDR_BZ, IN_BZ_INCLUDE, IN_BZ_ANCHOR_LABEL, IN_BZ_MULTIPLIERS, IN_BZ_TIER_NAMES, IN_BZ_ENABLE_UP, IN_BZ_ENABLE_DOWN, IN_BZ_INCLUDE_CB
     };
     if (sc.SetDefaults) {
         sc.GraphName = "Level Aggregator";
@@ -454,7 +485,44 @@ SCSFExport scsf_LevelAggregator(SCStudyInterfaceRef sc) {
         sc.Input[IN_INCLUDE_DESCRIPTION].Name = "Include Description in Export";
         sc.Input[IN_INCLUDE_DESCRIPTION].SetYesNo(1);
         sc.Input[IN_INCLUDE_DESCRIPTION].DisplayOrder = order++;
-        
+
+        // ===== BALANCE ZONE LEVELS =====
+        // Re-derives the latest Balance Zone Engine anchor's tier levels from the user-drawn anchor
+        // rectangle on each source chart (excluding this study's own chart). Geometry matches
+        // BalanceZoneEngine.cpp / DOMBalanceZone.cpp: price = top/bot +/- m*h, h = top - bot.
+        sc.Input[IN_HDR_BZ].Name = "===== BALANCE ZONE LEVELS =====";
+        sc.Input[IN_HDR_BZ].SetInt(0);
+        sc.Input[IN_HDR_BZ].SetIntLimits(0, 0);
+        sc.Input[IN_HDR_BZ].DisplayOrder = order++;
+
+        sc.Input[IN_BZ_INCLUDE].Name = "Include Balance Zone Levels";
+        sc.Input[IN_BZ_INCLUDE].SetYesNo(0);
+        sc.Input[IN_BZ_INCLUDE].DisplayOrder = order++;
+
+        sc.Input[IN_BZ_ANCHOR_LABEL].Name = "BZ Anchor Label (match Balance Zone Engine)";
+        sc.Input[IN_BZ_ANCHOR_LABEL].SetString("BZ");
+        sc.Input[IN_BZ_ANCHOR_LABEL].DisplayOrder = order++;
+
+        sc.Input[IN_BZ_MULTIPLIERS].Name = "BZ Tier Multipliers (comma-separated m)";
+        sc.Input[IN_BZ_MULTIPLIERS].SetString("2,6,14,30");
+        sc.Input[IN_BZ_MULTIPLIERS].DisplayOrder = order++;
+
+        sc.Input[IN_BZ_TIER_NAMES].Name = "BZ Tier Names (paired with multipliers)";
+        sc.Input[IN_BZ_TIER_NAMES].SetString("2x,4x,8x,16x");
+        sc.Input[IN_BZ_TIER_NAMES].DisplayOrder = order++;
+
+        sc.Input[IN_BZ_ENABLE_UP].Name = "BZ Include Up Tiers";
+        sc.Input[IN_BZ_ENABLE_UP].SetYesNo(1);
+        sc.Input[IN_BZ_ENABLE_UP].DisplayOrder = order++;
+
+        sc.Input[IN_BZ_ENABLE_DOWN].Name = "BZ Include Down Tiers";
+        sc.Input[IN_BZ_ENABLE_DOWN].SetYesNo(1);
+        sc.Input[IN_BZ_ENABLE_DOWN].DisplayOrder = order++;
+
+        sc.Input[IN_BZ_INCLUDE_CB].Name = "BZ Include Cost Basis (High/Low)";
+        sc.Input[IN_BZ_INCLUDE_CB].SetYesNo(1);
+        sc.Input[IN_BZ_INCLUDE_CB].DisplayOrder = order++;
+
         return;
     }
 
@@ -557,7 +625,8 @@ SCSFExport scsf_LevelAggregator(SCStudyInterfaceRef sc) {
             targetLabels.push_back(trimmed); labelFindAll.push_back(findAll);
         }
     }
-    if (targetLabels.empty()) return;
+    bool includeBZ = sc.Input[IN_BZ_INCLUDE].GetYesNo() != 0;
+    if (targetLabels.empty() && !includeBZ) return;
     std::vector<ChartConfig> charts; SCString cfgStr = sc.Input[IN_CHART_CONFIG].GetString();
     if (!cfgStr.IsEmpty()) {
         SCString current; int priority = 0;
@@ -602,6 +671,73 @@ SCSFExport scsf_LevelAggregator(SCStudyInterfaceRef sc) {
             if (dIdx > 5000) break;
         }
     }
+
+    // ----- Balance Zone tier levels: expand the latest anchor on each source chart -----
+    // Excludes this study's own chart (its zone is already drawn natively there). The derived
+    // levels are appended to allLevels so they flow through the same sort/cluster/display pipeline.
+    if (includeBZ) {
+        SCString bzLabel = TrimSCString(sc.Input[IN_BZ_ANCHOR_LABEL].GetString());
+        bool bzUp   = sc.Input[IN_BZ_ENABLE_UP].GetYesNo() != 0;
+        bool bzDown = sc.Input[IN_BZ_ENABLE_DOWN].GetYesNo() != 0;
+        bool bzCB   = sc.Input[IN_BZ_INCLUDE_CB].GetYesNo() != 0;
+
+        // Parse multipliers (m values) and their paired tier names.
+        std::vector<int> bzMults; std::vector<SCString> bzNames;
+        auto SplitCSV = [&](const SCString& in, std::vector<SCString>& out) {
+            SCString cur;
+            for (int i = 0; i < in.GetLength(); ++i) {
+                if (in[i] == ',') { out.push_back(TrimSCString(cur)); cur = ""; }
+                else cur += in[i];
+            }
+            out.push_back(TrimSCString(cur));
+        };
+        std::vector<SCString> multTokens;
+        SplitCSV(sc.Input[IN_BZ_MULTIPLIERS].GetString(), multTokens);
+        for (auto& t : multTokens) { if (!t.IsEmpty()) { int m = atoi(t.GetChars()); if (m > 0) bzMults.push_back(m); } }
+        SplitCSV(sc.Input[IN_BZ_TIER_NAMES].GetString(), bzNames);
+
+        for (auto& c : charts) {
+            if (c.ChartNumber == sc.ChartNumber) continue;  // skip the chart this study sits on
+            double top = 0, bot = 0;
+            if (!FindLatestBZAnchor(sc, c.ChartNumber, bzLabel, top, bot)) continue;
+            double h = top - bot;
+            if (h <= 0.0) continue;
+
+            auto AddBZ = [&](double price, const char* desc) {
+                LevelEntry e;
+                e.Label = "BZ";
+                e.Description = desc;
+                e.Price = price;
+                e.SourceChart = c.ChartNumber;
+                e.ChartName = c.CustomName;
+                e.ChartPriority = c.Priority;
+                allLevels.push_back(e);
+            };
+
+            if (bzCB) { AddBZ(top, "BZ CB High"); AddBZ(bot, "BZ CB Low"); }
+
+            for (size_t i = 0; i < bzMults.size(); ++i) {
+                int m = bzMults[i];
+                SCString nm;
+                if (i < bzNames.size() && !bzNames[i].IsEmpty()) nm = bzNames[i];
+                else nm.Format("%dx", m);
+                SCString dTop, dBot;
+                if (bzUp) {
+                    dTop.Format("BZ +%s Top", nm.GetChars());
+                    dBot.Format("BZ +%s Bottom", nm.GetChars());
+                    AddBZ(top + m * h, dTop.GetChars());
+                    AddBZ(bot + m * h, dBot.GetChars());
+                }
+                if (bzDown) {
+                    dTop.Format("BZ -%s Top", nm.GetChars());
+                    dBot.Format("BZ -%s Bottom", nm.GetChars());
+                    AddBZ(top - m * h, dTop.GetChars());
+                    AddBZ(bot - m * h, dBot.GetChars());
+                }
+            }
+        }
+    }
+
     auto Compare = [](const LevelEntry& a, const LevelEntry& b, int type) -> int {
         switch (type) {
             case 0: return (a.Price > b.Price) ? 1 : (a.Price < b.Price) ? -1 : 0;
